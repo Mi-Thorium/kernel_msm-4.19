@@ -84,6 +84,7 @@ struct fpc1020_data {
 	int rst_gpio;
 	int nbr_irqs_received;
 	int nbr_irqs_received_counter_start;
+	bool compatible_enabled;
 	bool prepared;
 	atomic_t wakeup_enabled; /* Used both in ISR and non-ISR */
 };
@@ -419,6 +420,59 @@ static ssize_t irq_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(irq);
 
+static irqreturn_t fpc1020_irq_handler(int irq, void *handle);
+
+/*
+ * Compatibility switch used by the vendor fingerprint HAL. Writing
+ * "enable" arms the sensor (GPIOs/pinctrl/irq are already set up at
+ * probe time, only the reset pulse is issued here), writing "disable"
+ * releases the irq so the HAL can fall back to another sensor type.
+ */
+static ssize_t compatible_all_set(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct fpc1020_data *fpc1020 = dev_get_drvdata(dev);
+	int rc = 0;
+
+	mutex_lock(&fpc1020->lock);
+
+	if (!strncmp(buf, "enable", strlen("enable"))) {
+		if (!fpc1020->compatible_enabled) {
+			int irqf = IRQF_TRIGGER_RISING | IRQF_ONESHOT;
+
+			if (of_property_read_bool(dev->of_node,
+					"fpc,enable-wakeup")) {
+				irqf |= IRQF_NO_SUSPEND;
+				device_init_wakeup(dev, 1);
+			}
+			rc = devm_request_threaded_irq(dev,
+					gpio_to_irq(fpc1020->irq_gpio),
+					NULL, fpc1020_irq_handler, irqf,
+					dev_name(dev), fpc1020);
+			if (rc) {
+				dev_err(dev, "could not request irq %d\n",
+						gpio_to_irq(fpc1020->irq_gpio));
+				goto exit;
+			}
+			enable_irq_wake(gpio_to_irq(fpc1020->irq_gpio));
+			fpc1020->compatible_enabled = 1;
+		}
+		hw_reset(fpc1020);
+	} else if (!strncmp(buf, "disable", strlen("disable"))) {
+		if (fpc1020->compatible_enabled) {
+			disable_irq_wake(gpio_to_irq(fpc1020->irq_gpio));
+			devm_free_irq(dev, gpio_to_irq(fpc1020->irq_gpio),
+					fpc1020);
+			fpc1020->compatible_enabled = 0;
+		}
+	}
+
+exit:
+	mutex_unlock(&fpc1020->lock);
+	return rc ? rc : count;
+}
+static DEVICE_ATTR(compatible_all, 0200, NULL, compatible_all_set);
+
 static struct attribute *attributes[] = {
 	&dev_attr_pinctl_set.attr,
 	&dev_attr_device_prepare.attr,
@@ -428,6 +482,7 @@ static struct attribute *attributes[] = {
 	&dev_attr_handle_wakelock.attr,
 	&dev_attr_clk_enable.attr,
 	&dev_attr_irq.attr,
+	&dev_attr_compatible_all.attr,
 	NULL
 };
 
@@ -545,6 +600,7 @@ static int fpc1020_probe(struct platform_device *pdev)
 	dev_dbg(dev, "requested irq %d\n", gpio_to_irq(fpc1020->irq_gpio));
 
 	enable_irq_wake(gpio_to_irq(fpc1020->irq_gpio));
+	fpc1020->compatible_enabled = 1;
 
 	fpc1020->ttw_wl = wakeup_source_register(dev, "fpc_ttw_wl");
 	if (!fpc1020->ttw_wl)
